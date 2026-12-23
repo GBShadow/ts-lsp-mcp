@@ -1,132 +1,155 @@
 # ts-lsp-mcp
 
-An MCP server that exposes the TypeScript 7 native language server (`tsc --lsp --stdio`, the Go-based compiler) to coding agents: go to definition, find references, hover types, file diagnostics — answered by the compiler that will actually build the project, rather than reconstructed from text search.
+Servidor **MCP (Model Context Protocol)** que expõe o **Language Server nativo do TypeScript 7** (`tsc --lsp --stdio`, compilador escrito em Go) para agentes de código e IDEs compatíveis com MCP.
 
-```
-LLM host (Claude Code / VS Code / other MCP hosts)
-        │  MCP over stdio
+Este repositório é um fork mantido com correções práticas para **Windows** e **busca de símbolos em servidor frio**, baseado em [`trophygeek/ts-lsp-mcp`](https://github.com/trophygeek/ts-lsp-mcp) (licença MIT).
+
+```text
+Agente / Cliente MCP (Antigravity / OpenCode / Freebuff / Claude Code / VS Code)
+        │  MCP sobre stdio
         ▼
-   ts-lsp-mcp (this project, Node)
-        │  LSP (JSON-RPC over stdio)
+   ts-lsp-mcp (Node.js)
+        │  LSP (JSON-RPC sobre stdio)
         ▼
-   tsc --lsp --stdio   (TypeScript 7 native, Go binary)
+   tsc --lsp --stdio   (TypeScript 7 nativo, binário Go)
 ```
 
-The design constraints, stated up front:
+---
 
-- **One language, one project root per instance.** Pass `--root`; run multiple instances for multiple projects. This is not a polyglot bridge.
-- **Read-only.** Navigation and diagnostics only. There are no rename, code-action, or edit tools, and there will not be; edits stay in the agent's normal file-editing path where they are reviewable.
-- **The compiler is the index.** Symbol lookups go through `workspace/symbol` on the live server. There is no side database to build, warm, or invalidate.
-- **Disk truth.** Before every request the target file is re-read from disk and synced to the server, so results reflect the latest edits regardless of who made them.
-- **Lazy lifecycle.** The LSP process starts on the first tool call and is restarted if it crashes.
+## O que é e para que serve
 
-## How it relates to existing tools
+Ao analisar código TypeScript/JavaScript com agentes de IA, depender apenas de `grep`/busca textual costuma gerar falsos positivos (comentários, strings, nomes iguais em arquivos diferentes) e falha em rastrear imports com alias, re-exports ou tipos inferidos.
 
-Several projects bridge MCP to language servers. Which one fits depends on the repository and the agent; ts-lsp-mcp was built for a specific case.
+O `ts-lsp-mcp` resolve isso conectando o agente diretamente ao compilador do **TypeScript 7**:
 
-- **[mcp-language-server](https://github.com/isaacphi/mcp-language-server)** (isaacphi, Go) is the best-known generic MCP↔LSP proxy: point it at any stdio language server and get definition, references, rename, and diagnostics. For TypeScript it drives the Node-based `typescript-language-server`, so it inherits tsserver-era startup and query latency, and its tools take file/line/column positions — the agent has to grep first to find them. It also includes rename, a write operation. A fork (t3ta) manages multiple language servers in one process for polyglot repos. If your repo mixes languages, this family is the right shape; ts-lsp-mcp deliberately is not.
-- **[lsmcp](https://github.com/mizchi/lsmcp)** (mizchi) is the nearest neighbor. It is multi-language with a pluggable `--bin`, and it already supports `tsgo` (the TS7 native preview) as a backend — if you want TS7-native queries plus other languages behind one server, use lsmcp. The differences are architectural: lsmcp requires Node 22+ and maintains its own index/overview layer (project overview, symbol search backed by SQLite); ts-lsp-mcp is a thinner single-language bridge (Node ≥ 18.17) that treats the compiler's own semantic index as the only source of truth, and spends its effort on query ergonomics (symbol-by-name targeting, disambiguation, misposition detection) instead of an index.
-- **[Serena](https://github.com/oraios/serena)** (Oraios) is a full agent toolkit rather than a bridge: symbol-level retrieval plus symbolic *editing* (replace symbol body, cross-file rename/move), 40+ languages, Python/uv runtime. If you want the agent to perform refactors through semantic tools, Serena is the serious option — nothing here competes with that. The tradeoffs are a much larger tool surface for the model to learn, a heavier runtime, and (for TS) the legacy language server underneath.
-- **[agent-lsp](https://www.agent-lsp.com/)** is a stateful multi-language runtime: it indexes the workspace once, keeps servers warm, routes files by extension across ~30 languages, and layers workflow tooling on top. Again a good fit for polyglot setups; again the legacy TS server underneath.
-- **Raw LSP wrappers** ([Tritlo/lsp-mcp](https://github.com/tritlo/lsp-mcp), jonrad/lsp-mcp, and similar) expose LSP requests more or less directly — hover, completions, code actions, explicit server start. Maximum generality, minimum ergonomics: the agent manages positions, document lifecycle, and sometimes server startup itself.
+- **Navegação semântica real**: ir para definição, encontrar todas as referências no projeto, ir para definição de tipo e listar implementações.
+- **Inspeção de tipos**: obter a assinatura inferida e JSDoc (`ts_hover`) sem precisar ler o arquivo inteiro.
+- **Diagnósticos do compilador**: checar erros de tipo de um arquivo (`ts_diagnostics`) usando exatamente o mesmo `tsconfig.json` do projeto.
+- **Somente leitura por design**: não expõe ferramentas de rename/edição; alterações continuam no fluxo normal e revisável de edição de arquivos do agente.
+- **Ciclo de vida preguiçoso (lazy)**: o processo LSP só sobe na primeira chamada de ferramenta e é reiniciado automaticamente se cair.
+- **Verdade do disco**: antes de cada consulta, o arquivo alvo é relido do disco e sincronizado via `didOpen`/`didChange`.
 
-What ts-lsp-mcp does that the above do not, in combination:
+### Por que usar este fork?
 
-- **Built on `tsc --lsp` specifically.** TypeScript 7.0 ships no programmatic API (planned for 7.1); the LSP is the supported integration surface, and the Go compiler answers these queries in milliseconds where tsserver took seconds on large projects. Binary resolution and version gating (rejecting a TS ≤ 6 `tsc`, which has no `--lsp` flag) are handled here rather than left to the user.
-- **Symbol-by-name targeting with disambiguation.** Every navigation tool accepts a bare `symbol` name, resolved through the compiler's semantic index. Ambiguous names return a disambiguation list; unknown names return close matches. Position-based bridges require a grep-then-position two-step for the most common agent question ("where is X defined / used").
-- **Misposition detection.** Positional queries echo the identifier actually found under the position, so an off-by-a-few column guess produces a visibly wrong symbol name instead of a silently wrong answer.
-- **Read-only by design**, which matters if you want semantic navigation without adding a second write path outside the agent's normal, reviewable file edits.
+Além do projeto original, este fork inclui duas correções importantes:
 
-And what it deliberately does not do: multiple languages, multiple roots per instance, editing/refactoring, completions (an agent writing whole edits has little use for cursor completions), or embedded languages — see limitations below.
+1. **Resolução do `tsc` local no Windows (`src/config.ts`)**: shims `.bin/tsc` gerados pelo npm no Windows são scripts de shell/cmd e falham ao serem executados diretamente com `spawnSync`. Agora o servidor lê o `package.json` do pacote `typescript` local e executa o entrypoint via `process.execPath` (`node.exe`), validando corretamente a versão `>= 7`.
+2. **Busca de símbolos em servidor frio (`src/resolve.ts`)**:
+   - Quando `file` é informado junto com `symbol`, o servidor abre o arquivo (`didOpen`) e consulta `textDocument/documentSymbol` (suportando tanto árvore hierárquica com `selectionRange` quanto resposta plana), em vez de depender de `workspace/symbol` ainda não populado.
+   - Quando apenas `symbol` é informado e `workspace/symbol` retorna vazio (ou sem match exato), a mensagem informa explicitamente que o índice do workspace pode estar incompleto/não pronto e orienta a passar `file`, evitando falsos negativos.
+3. **Testes automatizados (`test/`)**: suite cobrindo resolução no Windows (`test/config.test.mjs`) e resolução de símbolos (`test/resolve.test.mjs`).
 
-## When it makes sense
+---
 
-Use ts-lsp-mcp when all of these hold:
+## Ferramentas MCP disponíveis
 
-1. The project is TypeScript/JavaScript (`.ts/.tsx/.js/.jsx`) and can adopt TypeScript 7.
-2. The agent's failure mode you care about is navigation — answering "who calls this", "what type is this", "does this still type-check" from grep and guesswork.
-3. You want those answers from the compiler without giving the agent a semantic write path.
+Todas as posições (`line` e `column`) são **1-based** (como exibido em editores).
 
-Reach for something else when: the repo is polyglot (lsmcp, agent-lsp, or the mcp-language-server fork), you want semantic refactoring tools (Serena), you're stuck on TS ≤ 6 or need Vue/Svelte/Astro support (any tsserver-based bridge), or your host already provides equivalent built-in code intelligence.
-
-Companion project: [ts-header](../ts-header) solves the adjacent problem — cheap whole-file/project *orientation* via header-style signature listings. The two compose: headers to find the right place, this server for precise questions once there.
-
-## Tools
-
-| Tool | What it does |
+| Ferramenta | O que faz |
 | --- | --- |
-| `ts_definition` | Go to definition — by `symbol` name or `file`/`line`/`column` |
-| `ts_type_definition` | Jump to the *type's* declaration |
-| `ts_implementations` | Find implementations of an interface/abstract member |
-| `ts_references` | All references project-wide (follows aliased imports; no comment/string false positives) |
-| `ts_hover` | Inferred type + JSDoc for a symbol |
-| `ts_document_symbols` | Outline of a file (declaration-level by default; `depth: "all"` for locals) |
-| `ts_workspace_symbols` | Fuzzy symbol search across the project |
-| `ts_diagnostics` | Type-check a file; errors with code context |
-| `ts_server_info` | Which TS binary/version is in use |
+| `ts_definition` | Vai para a definição de um símbolo (`symbol` ou `file` + `line` + `column`) |
+| `ts_type_definition` | Vai para a declaração do **tipo** do símbolo |
+| `ts_implementations` | Encontra implementações concretas de uma interface ou membro abstrato |
+| `ts_references` | Lista todas as referências reais no projeto inteiro (segue aliases/re-exports) |
+| `ts_hover` | Mostra o tipo inferido e JSDoc do símbolo |
+| `ts_document_symbols` | Lista a estrutura de um arquivo (`declarations` por padrão ou `depth: "all"`) |
+| `ts_workspace_symbols` | Busca fuzzy de símbolos no workspace |
+| `ts_diagnostics` | Executa checagem de tipos em um arquivo e retorna erros com contexto |
+| `ts_server_info` | Mostra qual binário/versão do TypeScript 7 está sendo usado |
 
-All positions are 1-based (line and column), matching what editors and models display.
-
-### Targeting symbols by name
-
-Every navigation tool accepts either a name or an exact position:
+### Exemplos de chamada de alvo
 
 ```jsonc
-{ "symbol": "offerSpotToWaitlist" }             // one call, no position needed
-{ "symbol": "process", "file": "src/queue.ts" } // disambiguate same-named symbols
-{ "file": "src/queue.ts", "line": 42, "column": 10 } // exact occurrence
+{ "symbol": "greet", "file": "src/example.ts" }    // recomendado em servidor frio
+{ "symbol": "offerSpotToWaitlist" }                // busca no índice do workspace
+{ "file": "src/example.ts", "line": 10, "column": 17 } // posição exata (1-based)
 ```
 
-### Output conventions
+---
 
-Three conventions exist because of observed agent failure modes:
+## Requisitos
 
-- Positional queries echo the resolved identifier (`124 reference(s) to 'internal' (symbol at …)`), making a mispositioned query visible.
-- Reference results lead with a per-file tally. When every reference lands in a single file, the output notes that codegen or proxy indirection (e.g. framework-generated API namespaces) may hide cross-file usages and suggests a text-search cross-check, since a confidently incomplete reference list is worse than none.
-- Results end with `//`-prefixed next-step hints (`// callers: ts_references({symbol: "…"})`), so the follow-up call is spelled out rather than left to tool-selection luck.
+- **Node.js ≥ 18.17** (para executar o `ts-lsp-mcp`)
+- **TypeScript 7** disponível para o projeto alvo, por qualquer uma das opções:
+  - `npm install -D typescript@^7` no projeto alvo (**recomendado**), ou
+  - `npm install -g @typescript/native-preview` (fornece `tsgo`), ou
+  - caminho explícito via `--lsp-path` ou variável `TS_LSP_SERVER_PATH`.
 
-## Requirements
+Ordem de resolução do binário:
+1. `--lsp-path` / `TS_LSP_SERVER_PATH`
+2. `node_modules/.bin/tsc` local do projeto (versão `>= 7`)
+3. `node_modules/.bin/tsgo` local do projeto
+4. `tsgo` no `PATH`
+5. `tsc` no `PATH` (versão `>= 7`)
 
-- Node.js ≥ 18.17 (to run this server)
-- TypeScript 7 available for the *target* project — any of:
-  - `npm install -D typescript@^7` in that project (recommended), or
-  - `npm install -g @typescript/native-preview` (provides `tsgo`), or
-  - an explicit binary via `--lsp-path` / `TS_LSP_SERVER_PATH`
+> Um `tsc` do TypeScript `<= 6` não possui a flag `--lsp` e é rejeitado com uma mensagem explicativa.
 
-Binary resolution order: explicit path → project-local `node_modules/.bin/tsc` (v7+) → project-local `tsgo` → `tsgo` on PATH → `tsc` on PATH (v7+). A TypeScript ≤ 6 `tsc` is rejected with an explanatory error (it has no `--lsp` flag).
+---
 
-## Install & build
+## Instalação e build
 
 ```bash
+git clone https://github.com/GBShadow/ts-lsp-mcp.git
 cd ts-lsp-mcp
 npm install
 npm run build
-
-# sanity check against a real project:
-node dist/index.js --root /path/to/your/ts/project --self-test
 ```
 
-`--self-test` resolves the binary, performs an LSP handshake, and exits — run it once per project before wiring up a host, so configuration problems surface as a readable error rather than a silent tool failure inside the agent.
+### Teste rápido (`--self-test`)
 
-## Hooking it up
-
-### Claude Code
+Antes de conectar no seu cliente MCP, valide a resolução do TypeScript 7 e o handshake LSP em um projeto real:
 
 ```bash
-claude mcp add ts-lsp -- node /abs/path/to/ts-lsp-mcp/dist/index.js --root /abs/path/to/your/project
+node dist/index.js --root /caminho/do/seu/projeto --self-test
 ```
 
-Or in `.mcp.json` at your project root (`--root` can then be omitted, since cwd is the project):
+No Windows (PowerShell):
+
+```powershell
+node C:\caminho\para\ts-lsp-mcp\dist\index.js --root "C:\caminho\do\seu\projeto" --self-test
+```
+
+---
+
+## Como configurar nos clientes MCP
+
+### Configuração padrão (`mcp.json` — Freebuff / outros hosts stdio)
 
 ```json
 {
   "mcpServers": {
-    "ts-lsp": {
+    "typescript7-lsp": {
       "command": "node",
-      "args": ["/abs/path/to/ts-lsp-mcp/dist/index.js"]
+      "args": ["/caminho/para/ts-lsp-mcp/dist/index.js"]
     }
   }
 }
+```
+
+### OpenCode (`~/.config/opencode/opencode.json`)
+
+```json
+{
+  "mcp": {
+    "typescript7-lsp": {
+      "type": "local",
+      "command": ["node", "/caminho/para/ts-lsp-mcp/dist/index.js"],
+      "enabled": true
+    }
+  }
+}
+```
+
+### Antigravity (`agy`)
+
+```bash
+agy mcp add typescript7-lsp -- node /caminho/para/ts-lsp-mcp/dist/index.js
+```
+
+### Claude Code
+
+```bash
+claude mcp add ts-lsp -- node /caminho/para/ts-lsp-mcp/dist/index.js --root /caminho/do/seu/projeto
 ```
 
 ### VS Code (`.vscode/mcp.json`)
@@ -138,75 +161,75 @@ Or in `.mcp.json` at your project root (`--root` can then be omitted, since cwd 
       "type": "stdio",
       "command": "node",
       "args": [
-        "/abs/path/to/ts-lsp-mcp/dist/index.js",
-        "--root", "${workspaceFolder}"
+        "/caminho/para/ts-lsp-mcp/dist/index.js",
+        "--root",
+        "${workspaceFolder}"
       ]
     }
   }
 }
 ```
 
-or (exclude the root for Antigravity IDE 2.1+)
+> Em projetos onde o cliente já inicia o servidor com o `cwd` na raiz do repositório, `--root` pode ser omitido.
 
-```json
-{
-  "servers": {
-    "ts-lsp": {
-      "type": "stdio",
-      "command": "node",
-      "args": [
-        "/abs/path/to/ts-lsp-mcp/dist/index.js"
-      ]
-    }
-  }
-}
-```
+---
 
-### Other MCP hosts
+## Flags e variáveis de ambiente
 
-Any host that supports stdio MCP servers works the same way: configure the command as `node /abs/path/to/ts-lsp-mcp/dist/index.js --root <projectDir>`. Consult your host's documentation for where its `mcp.json` (or equivalent) lives.
-
-## Configuration reference
-
-| Flag | Env var | Meaning |
+| Flag | Variável de ambiente | Descrição |
 | --- | --- | --- |
-| `--root <dir>` | `TS_LSP_PROJECT_ROOT` | Project root (default: cwd) |
-| `--lsp-path <bin>` | `TS_LSP_SERVER_PATH` | Explicit TS 7 binary (`tsc` or `tsgo`) |
-| `--self-test` | — | Resolve binary, do an LSP handshake, exit |
+| `--root <dir>` | `TS_LSP_PROJECT_ROOT` | Diretório raiz do projeto alvo (padrão: `cwd`) |
+| `--lsp-path <bin>` | `TS_LSP_SERVER_PATH` | Caminho explícito para o binário TS 7 (`tsc` ou `tsgo`) |
+| `--self-test` | — | Resolve o binário, faz handshake LSP e encerra |
 
-## Limitations
+---
 
-- **Single language, single root.** Files outside `--root` are rejected. Polyglot repos need one instance per project, or one of the multi-language bridges above.
-- **Embedded languages are unsupported.** Vue SFCs, Svelte, Astro, MDX, and Angular templates depend on the TypeScript 6 API and are not handled by TS7's language server yet. Plain `.ts/.tsx/.js/.jsx` is fully supported.
-- **Columns are UTF-16 code units** (the LSP default). For ordinary code this matches character counts; lines containing emoji or astral characters may be off by the code-unit difference.
-- **No programmatic-API fallback.** TypeScript 7.0 ships no compiler API (planned for 7.1); anything the LSP does not expose, this server cannot expose either.
-
-## Development
+## Desenvolvimento e testes
 
 ```bash
-npm run dev          # run from source via tsx
-npm run build        # compile with the TS7 tsc
+npm run dev       # executa direto de src/ com tsx
+npm run build     # compila src/ -> dist/
+npm run typecheck # checagem de tipos sem emitir arquivos
+npm run lint      # ESLint
+
+# testes unitários
+npx --no-install tsx --test test/config.test.mjs test/resolve.test.mjs
 ```
 
-Project layout:
+### Estrutura do projeto
 
-```
+```text
 src/
-  index.ts          CLI entry, MCP stdio transport
-  config.ts         TS7 binary resolution + version gating
-  session.ts        LSP lifecycle (lazy start, restart-on-crash)
-  resolve.ts        symbol-name -> position resolution + disambiguation
+  index.ts          entrypoint CLI e transporte MCP stdio
+  config.ts         resolução do binário TS 7 (incl. suporte Windows)
+  session.ts        ciclo de vida do LSP (lazy start e restart)
+  resolve.ts        resolução de símbolo (documentSymbol + workspace/symbol)
   lsp/
-    jsonrpc.ts      Content-Length framing codec
-    client.ts       LSP client (handshake, requests, diagnostics)
-    documents.ts    didOpen/didChange sync from disk
+    jsonrpc.ts      framing JSON-RPC (Content-Length)
+    client.ts       cliente LSP (handshake, requests, diagnósticos)
+    documents.ts    sincronização didOpen/didChange a partir do disco
   mcp/
-    server.ts       MCP tool definitions
+    server.ts       registro das ferramentas MCP
   util/
-    position.ts     1-based ⇄ 0-based, path ⇄ URI
-    snippet.ts      source previews / context snippets
+    position.ts     conversão 1-based ⇄ 0-based e caminho ⇄ URI
+    snippet.ts      recortes de código para contexto/diagnósticos
+test/
+  config.test.mjs   testes de resolução do shim npm no Windows
+  resolve.test.mjs  testes de resolução de símbolos (frio/workspace/ambíguo)
 ```
 
-## License
+---
 
-MIT
+## Limitações conhecidas
+
+- **Uma linguagem e uma raiz por instância**: arquivos fora de `--root` são rejeitados.
+- **Linguagens embutidas ainda não suportadas pelo TS 7 LSP**: SFCs Vue, Svelte, Astro, MDX e templates Angular dependem da API do TS 6. Arquivos `.ts`, `.tsx`, `.js` e `.jsx` são totalmente suportados.
+- **Code-fixes / refatorações**: o LSP nativo do TypeScript 7 não expõe o contrato `getCodeFixesAtPosition` da ponte TS 5.x, e este servidor é propositalmente somente leitura.
+- **Colunas em UTF-16**: padrão do protocolo LSP (linhas com emoji/caracteres fora do BMP podem variar na contagem de coluna).
+
+---
+
+## Créditos e licença
+
+- Projeto original: [`trophygeek/ts-lsp-mcp`](https://github.com/trophygeek/ts-lsp-mcp)
+- Licença: [MIT](LICENSE)

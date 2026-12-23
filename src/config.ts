@@ -17,9 +17,9 @@ export interface ResolveOptions {
   explicitPath?: string;
 }
 
-function tryVersion(bin: string): string | undefined {
+function tryVersion(bin: string, args: string[] = []): string | undefined {
   try {
-    const res = spawnSync(bin, ["--version"], {
+    const res = spawnSync(bin, [...args, "--version"], {
       encoding: "utf8",
       timeout: 15_000,
     });
@@ -99,11 +99,27 @@ export function resolveLspServer(opts: ResolveOptions): ServerCommand {
   // 2. project-local tsc (TypeScript 7 stable)
   const localTsc = findInNodeModules(opts.projectRoot, "tsc");
   if (localTsc) {
-    const version = tryVersion(localTsc);
+    let command = localTsc;
+    let prefix: string[] = [];
+    if (process.platform === "win32") {
+      // npm's extensionless .bin entry is a shell script, not an executable.
+      const packageDir = path.resolve(path.dirname(localTsc), "..", "typescript");
+      try {
+        const manifest = JSON.parse(fs.readFileSync(path.join(packageDir, "package.json"), "utf8"));
+        const entry = typeof manifest.bin === "string" ? manifest.bin : manifest.bin?.tsc;
+        if (typeof entry === "string") {
+          command = process.execPath;
+          prefix = [path.resolve(packageDir, entry)];
+        }
+      } catch {
+        // Keep the original candidate if package metadata cannot be read.
+      }
+    }
+    const version = tryVersion(command, prefix);
     if ((majorOf(version) ?? 0) >= 7) {
       return {
-        command: localTsc,
-        args: lspArgs,
+        command,
+        args: [...prefix, ...lspArgs],
         source: "project-local node_modules/.bin/tsc",
         version,
       };

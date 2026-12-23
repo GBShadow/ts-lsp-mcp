@@ -52,11 +52,41 @@ function dedupeSymbols(matches: SymbolInformation[]): SymbolInformation[] {
   });
 }
 
+interface DocumentSymbol {
+  name: string;
+  kind: number;
+  selectionRange: LspRange;
+  children?: DocumentSymbol[];
+}
+
+function flattenDocumentSymbols(
+  symbols: (DocumentSymbol | SymbolInformation)[],
+  uri: string,
+  containerName?: string,
+): SymbolInformation[] {
+  const result: SymbolInformation[] = [];
+  for (const symbol of symbols) {
+    if ("location" in symbol) {
+      result.push(symbol);
+    } else {
+      result.push({
+        name: symbol.name,
+        kind: symbol.kind,
+        location: { uri, range: symbol.selectionRange },
+        containerName,
+      });
+      if (symbol.children) {
+        result.push(...flattenDocumentSymbols(symbol.children, uri, symbol.name));
+      }
+    }
+  }
+  return result;
+}
+
 /**
- * Resolve a tool target given either (a) a symbol name, resolved through the
- * server's semantic index via workspace/symbol, or (b) an exact 1-based
- * file/line/column position. Symbol mode returns a disambiguation message
- * when the name is ambiguous, and near-miss suggestions when it's unknown.
+ * Resolve a symbol through document symbols when a file is supplied, or the
+ * workspace index otherwise, or resolve an exact 1-based file/line/column.
+ * Ambiguous names return a disambiguation message.
  */
 export async function resolveTarget(
   session: Session,
@@ -84,20 +114,28 @@ export async function resolveTarget(
 
   // Mode 2: symbol name
   if (symbol) {
-    const { client } = await session.ensure();
-    const result = await client.request("workspace/symbol", { query: symbol });
-    const all = (Array.isArray(result) ? result : []) as SymbolInformation[];
+    const { client, docs } = await session.ensure();
+    let all: SymbolInformation[];
+    if (file) {
+      const abs = session.resolveFile(file);
+      const { uri } = await docs.ensureOpen(abs);
+      const result = await client.request("textDocument/documentSymbol", {
+        textDocument: { uri },
+      });
+      all = Array.isArray(result)
+        ? flattenDocumentSymbols(result as (DocumentSymbol | SymbolInformation)[], uri)
+            .filter((s) => uriToPath(s.location.uri) === abs)
+        : [];
+    } else {
+      const result = await client.request("workspace/symbol", { query: symbol });
+      all = (Array.isArray(result) ? result : []) as SymbolInformation[];
+    }
 
     let matches = dedupeSymbols(all.filter((s) => s.name === symbol));
     if (!matches.length) {
       matches = dedupeSymbols(
         all.filter((s) => s.name.toLowerCase() === symbol.toLowerCase()),
       );
-    }
-    if (file && matches.length > 1) {
-      const absHint = session.resolveFile(file);
-      const filtered = matches.filter((s) => uriToPath(s.location.uri) === absHint);
-      if (filtered.length) matches = filtered;
     }
 
     if (matches.length === 1) {
@@ -115,17 +153,22 @@ export async function resolveTarget(
         ok: false,
         message:
           `Multiple symbols named '${symbol}' — specify which one by re-calling with ` +
-          `the matching \`file\` (plus \`symbol\`), or with exact file/line/column:\n` +
+          (file ? `exact file/line/column:\n` : `the matching \`file\` (plus \`symbol\`), or with exact file/line/column:\n`) +
           list.join("\n"),
       };
     }
     const fuzzy = dedupeSymbols(all).slice(0, 10);
     return {
       ok: false,
-      message: fuzzy.length
-        ? `No symbol named exactly '${symbol}'. Close matches:\n` +
-          fuzzy.map((s) => formatSymbolMatch(session.root, s)).join("\n")
-        : `No symbol matching '${symbol}' found in the project (checked semantic index, not raw text).`,
+      message: file
+        ? fuzzy.length
+          ? `No symbol named exactly '${symbol}' in ${file}. Available symbols:\n` +
+            fuzzy.map((s) => formatSymbolMatch(session.root, s)).join("\n")
+          : `No symbol matching '${symbol}' found in ${file}.`
+        : `No exact symbol named '${symbol}' returned by the workspace index; the index may be incomplete or not ready. Specify a file to search its document symbols.` +
+          (fuzzy.length
+            ? `\nClose matches:\n` + fuzzy.map((s) => formatSymbolMatch(session.root, s)).join("\n")
+            : ""),
     };
   }
 
